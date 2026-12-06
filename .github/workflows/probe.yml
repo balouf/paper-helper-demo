@@ -1,0 +1,67 @@
+# Probes of the GitHub Actions features that the workflows of paper-helper rely
+# on, seen from another repository. To be removed once answered.
+name: Probe
+
+on:
+  push:
+    branches: [main]
+    tags: ['probe-*']
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  paper:
+    # What a paper repository will do: one call to the workflow of the tool, at a tag.
+    permissions:
+      contents: write
+      pages: write
+      id-token: write
+    uses: balouf/paper-helper/.github/workflows/probe-paper.yml@probe-t0b
+
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      papers: ${{ steps.plan.outputs.papers }}
+    steps:
+      - id: plan
+        run: echo 'papers=[{"slug":"alpha"},{"slug":"beta"}]' >> "$GITHUB_OUTPUT"
+
+  hub:
+    # What the documentation of a package will do: a matrix over the build workflow of the tool.
+    needs: plan
+    strategy:
+      matrix:
+        paper: ${{ fromJson(needs.plan.outputs.papers) }}
+    uses: balouf/paper-helper/.github/workflows/probe-called.yml@probe-t0b
+    with:
+      slug: ${{ matrix.paper.slug }}
+
+  merge:
+    needs: [paper, hub]
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: paper-*
+          path: papers
+          merge-multiple: true
+
+      - name: Layout of the merged artifacts
+        run: find papers -type f | sort
+
+      - uses: actions/cache/restore@v6
+        id: cache
+        with:
+          path: out/alpha
+          key: probe-alpha-${{ github.run_id }}
+
+      - name: A cache saved by a called job, restored by the caller
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "cache-hit=${{ steps.cache.outputs.cache-hit }}"
+          find out -type f 2>/dev/null || true
+          gh cache list --repo "$GITHUB_REPOSITORY" --limit 20 || true
