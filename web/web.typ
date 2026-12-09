@@ -1,6 +1,6 @@
 // web.typ — web export layer (HTML and bundle targets) for Typst documents.
 // Source: https://github.com/balouf/paper-helper (MIT)
-// Version 0.5.0 (2026-11-13), checked with Typst 0.15.1.
+// Version 0.6.1 (2026-12-08), checked with Typst 0.15.1.
 // Vendored copy: keep it unmodified and list local patches below.
 //   Local patches: none.
 // Ships with web-content.css, web.css (and web.js for multi-page sites, epub.py
@@ -23,7 +23,7 @@
   message: "web.typ needs Typst 0.15 or later",
 )
 
-#let web-version = version(0, 5, 0)
+#let web-version = version(0, 6, 1)
 
 // -----------------------------------------------------------------------------
 // Guards and small helpers
@@ -48,12 +48,15 @@
 
 /// Renders `body` as an inline SVG in web targets (identity in PDF). Flowing
 /// content needs a width: the frame is as wide as `body` wants to be, up to
-/// `width`.
-#let frame(body, width: 45em) = context if target() != "paged" {
-  html.frame(context {
+/// `width`. On a narrow screen a frame shrinks with the page, which suits a
+/// drawing; with `shrink: false` it keeps the size of its text and scrolls
+/// sideways (a drawn equation, an algorithm).
+#let frame(body, width: 45em, shrink: true) = context if target() != "paged" {
+  let svg = html.frame(context {
     let w = measure(width: width, body).width
     block(width: if w > 0pt { w } else { width }, body)
   })
+  if shrink { svg } else { html.elem("div", attrs: (class: "no-shrink"), svg) }
 } else { body }
 
 #let _children(c) = {
@@ -305,7 +308,8 @@
 ///   when it is not numbered (a proof). So is any figure whose kind is in
 ///   `env-kinds`, caption or not (ctheorems stores the name of a theorem in the
 ///   caption and prints it itself).
-/// - Kinds listed in `frame-kinds` are rendered as SVG, with their caption.
+/// - Kinds listed in `frame-kinds` are rendered as SVG, with their caption;
+///   these frames are text (`frame` with `shrink: false`).
 /// - Everything else stays a `<figure>`; a drawing that contains no image is
 ///   framed as a whole.
 #let figure-rules(frame-kinds: ("algorithm",), env-kinds: ("thmenv",), frame-width: 45em, body) = {
@@ -332,7 +336,7 @@
       return html.elem("div", attrs: (class: classes.join(" "), .._anchor(it)), it.body)
     }
     if it.kind == image and not _contains(it.body, c => c.func() == image) { to-frame = true }
-    let body = if to-frame { frame(it.body, width: frame-width) } else { it.body }
+    let body = if to-frame { frame(it.body, width: frame-width, shrink: it.kind == image) } else { it.body }
     let caption-first = it.caption != none and figure.caption.position == top
     html.elem("figure", attrs: (class: "fig fig-" + kind, .._anchor(it)), {
       if caption-first { it.caption }
@@ -358,6 +362,8 @@
 /// - `overline`/`underline`, dropped by MathML export, become accents.
 /// - Equations using a function listed in `svg` fall back to SVG; `svg: true`
 ///   draws every equation, for reading apps that have no MathML.
+/// - An inline equation sits in `<span class="im">`: the stylesheet keeps it
+///   on the line of the punctuation and brackets that touch it.
 /// - Browsers have no tolerance when they stretch delimiters, so `(x + 1)`
 ///   gets oversized parentheses. With `tame-delimiters`, delimiters around
 ///   content that is not tall are emitted as fixed-size ones.
@@ -373,9 +379,13 @@
   show math.overline: it => on-web(it, it => math.accent(it.body, sym.macron))
   show math.underline: it => on-web(it, it => math.attach(math.limits(it.body), b: sym.macron))
   show math.equation: it => on-web(it, it => {
+    // An equation set inside another one stays bare: MathML holds no HTML element.
+    let inline(body) = if math.equation.supplement == _math-marker { body } else {
+      html.elem("span", attrs: (class: "im"), body)
+    }
     set math.equation(supplement: _math-marker)
     if svg == true or (type(svg) == array and svg.len() > 0 and _contains(it.body, c => c.func() in svg)) {
-      if it.block { frame(it, width: frame-width) } else { box(html.frame(it)) }
+      if it.block { frame(it, width: frame-width, shrink: false) } else { inline(box(html.frame(it))) }
     } else if it.block and number and it.numbering != none {
       html.elem("div", attrs: (class: "eq", .._anchor(it)), {
         it
@@ -384,7 +394,7 @@
           ..counter(math.equation).at(it.location()),
         ))
       })
-    } else { it }
+    } else if it.block { it } else { inline(it) }
   })
   body
 }
@@ -535,17 +545,64 @@
 // `article` has a parameter named `toc`.
 #let _toc = toc
 
-/// Front matter and shell of a self-contained article page. In PDF it returns
-/// `body` unchanged.
+/// Title block of a paper: title, authors, date, links, abstract, keywords and
+/// metadata, as `<header class="article-header">`. `article` puts it at the top
+/// of its page; the first page of a paper in several pages
+/// (`page("index.html")[...]`) calls it itself. Nothing in PDF.
 ///
 /// - authors: strings or dictionaries with `name` and optional `orcid`, `email`,
 ///   `affiliations`.
 /// - links: array of `(label, url)` pairs (PDF, code, DOI, ...).
 /// - meta: array of `(label, content)` pairs listed under the abstract
 ///   (supplementary material, funding, acknowledgements, ...).
-/// - toc: `true`, `false`, or the depth of the table of contents.
 /// - emails: `false` leaves the e-mail addresses out of the page (a `mailto:`
 ///   link on a public page is harvested more readily than one in a PDF).
+#let article-header(
+  title: none,
+  authors: (),
+  abstract: none,
+  keywords: (),
+  date: none,
+  links: (),
+  meta: (),
+  emails: true,
+) = context if target() != "paged" {
+  html.elem("header", attrs: (class: "article-header typst"), {
+    if title != none { html.elem("h1", attrs: (class: "title"), title) }
+    if authors.len() > 0 { html.elem("ul", attrs: (class: "authors"), authors.map(_author-item.with(emails: emails)).join()) }
+    if date != none { html.elem("p", attrs: (class: "date"), date) }
+    if links.len() > 0 {
+      html.elem("p", attrs: (class: "links"), links
+        .map(((label, url)) => html.elem("a", attrs: (href: url), label))
+        .join([ ]))
+    }
+    if abstract != none {
+      html.elem("section", attrs: (class: "abstract"), {
+        html.elem("h2", _s("abstract"))
+        abstract
+      })
+    }
+    if keywords.len() > 0 {
+      html.elem("p", attrs: (class: "keywords"), {
+        html.elem("strong", _s("keywords"))
+        [: ]
+        keywords.join(", ")
+      })
+    }
+    if meta.len() > 0 {
+      html.elem("dl", attrs: (class: "meta"), meta
+        .map(((label, value)) => html.elem("dt", label) + html.elem("dd", value))
+        .join())
+    }
+  })
+}
+
+/// Front matter and shell of a self-contained article page. In PDF it returns
+/// `body` unchanged.
+///
+/// - title, authors, abstract, keywords, date, links, meta, emails: the title
+///   block, see `article-header`.
+/// - toc: `true`, `false`, or the depth of the table of contents.
 /// - css: `auto` inlines web-content.css and web.css; a string replaces them;
 ///   `none` emits nothing.
 #let article(
@@ -564,34 +621,16 @@
   set document(title: title) if title != none
   context if target() == "paged" { body } else {
     if css != none { html.style(if css == auto { _css() } else { css }) }
-    html.elem("header", attrs: (class: "article-header typst"), {
-      if title != none { html.elem("h1", attrs: (class: "title"), title) }
-      if authors.len() > 0 { html.elem("ul", attrs: (class: "authors"), authors.map(_author-item.with(emails: emails)).join()) }
-      if date != none { html.elem("p", attrs: (class: "date"), date) }
-      if links.len() > 0 {
-        html.elem("p", attrs: (class: "links"), links
-          .map(((label, url)) => html.elem("a", attrs: (href: url), label))
-          .join([ ]))
-      }
-      if abstract != none {
-        html.elem("section", attrs: (class: "abstract"), {
-          html.elem("h2", _s("abstract"))
-          abstract
-        })
-      }
-      if keywords.len() > 0 {
-        html.elem("p", attrs: (class: "keywords"), {
-          html.elem("strong", _s("keywords"))
-          [: ]
-          keywords.join(", ")
-        })
-      }
-      if meta.len() > 0 {
-        html.elem("dl", attrs: (class: "meta"), meta
-          .map(((label, value)) => html.elem("dt", label) + html.elem("dd", value))
-          .join())
-      }
-    })
+    article-header(
+      title: title,
+      authors: authors,
+      abstract: abstract,
+      keywords: keywords,
+      date: date,
+      links: links,
+      meta: meta,
+      emails: emails,
+    )
     if toc != false { _toc(depth: if type(toc) == int { toc } else { 3 }) }
     html.elem("main", attrs: (class: "article typst"), body)
   }
